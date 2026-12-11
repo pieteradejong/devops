@@ -2,14 +2,22 @@
 #
 # test.sh — every test in this repo, in one command. CI runs exactly this.
 #
-#   ./test.sh                 all suites
-#   ./test.sh gate            one suite: toolchain | coverage | scan | shellcheck | ruff |
-#                                        gate | tools | dotaudit | logs | docs | templates
-#   ./test.sh --verbose       pass --verbose through to each suite
-#   ./test.sh --list          print each suite and what it proves; run nothing
+#   ./test.sh                all suites
+#   ./test.sh <step>         one suite: toolchain | coverage | scan | shellcheck | ruff |
+#                                       gate | tools | dotaudit | logs | docs | templates
+#   ./test.sh -v|--verbose   stream each suite's full output as it runs (the default under CI),
+#                            and pass --verbose through to each suite
+#   ./test.sh -q|--quiet     a passing suite shows only its last line of output
+#   ./test.sh --list         print each suite and what it proves; run nothing
+#   ./test.sh -h|--help      this header
 #
-# Colour only on a terminal; NO_COLOR=1 turns it off, FORCE_COLOR=1 turns it on.
-# Every suite runs even after one fails; the summary lists each with its exit code.
+# A run prints a preamble (project, branch @ commit, mode, tool versions, log dir, the plan), then
+# for each suite "[n/N] ▶ name  what it proves", the command, a heartbeat every HEARTBEAT seconds
+# (default 10, 0 turns it off) and a result line with the time and the suite's last lines of
+# output. A failure shows its last 40 lines, the full log and the command that reruns it. Every
+# suite runs even after one fails; a table of all of them and the counts end the run.
+# Colour on a terminal or under CI; NO_COLOR=1 turns it off, FORCE_COLOR=1 on.
+# Emoji are on; NO_EMOJI=1 turns them off. They sit beside ✓ ✗ ▷ ▶, never instead of them.
 #
 # Suites:
 #   [toolchain]  the tools below are installed, git at 2.54 or newer
@@ -26,23 +34,209 @@
 #   docs        scripts/test-docs.py            (policy doc links, anchors and index)
 #   templates   scripts/test-template-versions.py (template dependency drift, offline)
 #
-# Requires: git 2.54+, gitleaks, shellcheck, jq, ruff, python3.
+# Requires: git 2.54+, gitleaks, shellcheck, jq, ruff, python3. bash 3.2 compatible.
+set -uo pipefail
+cd "$(dirname "$0")" || exit 1
 
-set -u
-cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
+PROJECT="devops"
+TOOLS="bash git gitleaks shellcheck jq ruff python3"
 
-VERBOSE=""
-LIST=0
-ONLY=""
-for a in "$@"; do
-  case "$a" in
-    --verbose) VERBOSE="--verbose" ;;
-    --list)    LIST=1 ;;
-    toolchain|coverage|scan|shellcheck|ruff|gate|tools|dotaudit|logs|docs|templates) ONLY="$a" ;;
-    -h|--help) awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"; exit 0 ;;
-    *) echo "unknown argument: $a" >&2; exit 2 ;;
-  esac
+LIST=0; ONLY=""; VERBOSE="${VERBOSE:-}"; TAIL=3; ARGS="$*"
+SUITE_VERBOSE=""   # --verbose, passed through to each suite when asked for on the command line
+for arg in "$@"; do
+    case "$arg" in
+        --list) LIST=1 ;;
+        -v|--verbose) VERBOSE=1; SUITE_VERBOSE="--verbose" ;;
+        -q|--quiet) VERBOSE=0; TAIL=1 ;;
+        -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
+        -*) echo "Unknown option: $arg (see ./test.sh --help)"; exit 2 ;;
+        *) ONLY="$arg" ;;
+    esac
 done
+# A CI log is read after the run, by someone who was not watching: stream everything there.
+if [ -z "$VERBOSE" ]; then
+    if [ "${CI:-}" = true ] || [ "${GITHUB_ACTIONS:-}" = true ]; then VERBOSE=1; else VERBOSE=0; fi
+fi
+
+# Colour, decided once: off for NO_COLOR, on for FORCE_COLOR or GitHub Actions, else a terminal.
+if [ -n "${NO_COLOR:-}" ]; then COLOR=0
+elif [ "${FORCE_COLOR:-0}" != 0 ] || [ "${GITHUB_ACTIONS:-}" = true ]; then COLOR=1
+elif [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then COLOR=1
+else COLOR=0; fi
+if [ "$COLOR" -eq 1 ]; then
+    BOLD=$'\033[1m'; DIM=$'\033[2m'; RED=$'\033[31m'; GREEN=$'\033[32m'
+    YELLOW=$'\033[33m'; BLUE=$'\033[34m'; CYAN=$'\033[36m'; RESET=$'\033[0m'
+else
+    BOLD=''; DIM=''; RED=''; GREEN=''; YELLOW=''; BLUE=''; CYAN=''; RESET=''
+fi
+# Emoji, decided once: state only (claude/CLAUDE.md § Progress), next to the symbol, never alone.
+if [ -n "${NO_EMOJI:-}" ]; then
+    E_SUITE=''; E_RUN=''; E_WAIT=''; E_PASS=''; E_FAIL=''; E_SKIP=''; E_GREEN=''; E_RED=''; E_YELLOW=''
+else
+    E_SUITE='🧪 '; E_RUN='🔵 '; E_WAIT='⏳ '; E_PASS='✅ '; E_FAIL='❌ '; E_SKIP='⚠️  '
+    E_GREEN='🟢 '; E_RED='🔴 '; E_YELLOW='🟡 '
+fi
+HEARTBEAT="${HEARTBEAT:-10}"
+case "$HEARTBEAT" in ''|*[!0-9]*) HEARTBEAT=10 ;; esac
+
+# Parallel indexed arrays (bash 3.2 has no associative arrays).
+NAMES=(); RESULTS=(); SECONDS_TAKEN=()
+record() { NAMES+=("$1"); RESULTS+=("$2"); SECONDS_TAKEN+=("$3"); }
+
+# What each suite proves, in one line: shown as the suite starts and by --list.
+step_what() {
+    case "$1" in
+        toolchain)  echo "the required tools are installed, git at $GIT_MIN or newer" ;;
+        coverage)   echo "every script is in exactly one lint list; every scripts/test-* runs in a suite" ;;
+        scan)       echo "the gate finds no secret, personal value or forbidden file in the tree" ;;
+        shellcheck) echo "shellcheck is clean: security scripts at default severity, the rest at -S warning" ;;
+        ruff)       echo "ruff check is clean over every Python script" ;;
+        gate)       echo "the commit/push gate blocks what it must and passes what is clean" ;;
+        tools)      echo "the Claude guard hook, the GitHub sweep, the weekly audit, the dotaudit gate module" ;;
+        dotaudit)   echo "the read-only workspace audit reports what its fixtures hold" ;;
+        logs)       echo "decision log and changelog coverage: whatsup, the hooks, the gate's log rules" ;;
+        docs)       echo "policy doc links, anchors and index; workspace CLAUDE.md in sync; mermaid diagrams" ;;
+        templates)  echo "template dependency drift, against fixture registries (offline)" ;;
+        *)          echo "(no description: add one to step_what)" ;;
+    esac
+}
+
+# suite() runs twice: PHASE=plan counts the steps for [n/N] and the preamble, then PHASE=run runs
+# them (or PHASE=list prints them). wanted <name> <skip reason or "">: true when the step runs now.
+PHASE=plan; TOTAL=0; STEP_N=0; PLANNED=""; PLAN_SKIPS=0
+wanted() {
+    [ -z "$ONLY" ] || [ "$ONLY" = "$1" ] || return 1
+    case "$PHASE" in
+        plan) TOTAL=$((TOTAL + 1)); PLANNED="$PLANNED $1"
+              [ -z "$2" ] || PLAN_SKIPS=$((PLAN_SKIPS + 1)); return 1 ;;
+        list) printf '%s%-10s%s %s%s\n' "$BOLD" "$1" "$RESET" "$(step_what "$1")" \
+                  "${2:+  ${YELLOW}(skipped: $2)${RESET}}"; return 1 ;;
+    esac
+    STEP_N=$((STEP_N + 1))
+}
+
+info() { printf '   %s%-7s%s %s\n' "$DIM" "$1" "$RESET" "$2"; }
+
+tool_version() {
+    [ "$1" = bash ] && { echo "$BASH_VERSION"; return; }
+    command -v "$1" > /dev/null 2>&1 || { echo "not installed"; return; }
+    "$1" --version 2>&1 | grep -oE '[0-9]+(\.[0-9]+)+' | head -n 1
+}
+
+# What is about to be tested, and where: enough to tell two runs' logs apart.
+preamble() {
+    local here t tools="" branch sha dirty
+    here="$(pwd -P)"
+    # shellcheck disable=SC2088 # a literal ~ for display, not a path to expand
+    case "$here" in "$HOME"/*) here="~/${here#"$HOME"/}" ;; esac
+    printf '%s%s%s%s  test suite\n' "$BOLD" "$E_SUITE" "$PROJECT" "$RESET"
+    if git rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+        branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null)"
+        sha="$(git rev-parse --short HEAD 2>/dev/null || echo 'no commits')"
+        dirty="$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+        info repo "$here  ($branch @ $sha, $dirty uncommitted)"
+    else
+        info repo "$here  (not a git repo)"
+    fi
+    if [ "$VERBOSE" -eq 1 ]; then info mode "${ARGS:-default} · verbose: streaming every step"
+    else info mode "${ARGS:-default} · pass -v to stream every step's output"; fi
+    for t in $TOOLS; do tools="$tools${tools:+ · }$t $(tool_version "$t")"; done
+    info tools "$tools"
+    info logs "$LOG_DIR"
+    if [ "$PLAN_SKIPS" -gt 0 ]; then info plan "$TOTAL step(s):$PLANNED  ($PLAN_SKIPS to be skipped)"
+    else info plan "$TOTAL step(s):$PLANNED"; fi
+}
+
+# run_step <name> <command...>: announces the step, runs it with its output in a log (streamed with
+# -v), keeps a heartbeat while it is quiet, and reports the result. Never aborts the script.
+run_step() {
+    local name="$1"; shift
+    wanted "$name" "" || return 0
+    local log="$LOG_DIR/$name.log" start rc took last size prev=-1 a cmd=""
+    printf '\n%s%s[%s/%s] ▶ %s%s  %s\n' "$BOLD$CYAN" "$E_RUN" "$STEP_N" "$TOTAL" "$name" "$RESET" "$(step_what "$name")"
+    if [ "$(type -t "$1")" = function ]; then
+        printf '  %sƒ %s  (a function in test.sh)%s\n' "$DIM" "$1" "$RESET"
+    else
+        for a in "$@"; do case "$a" in *[[:space:]]*) cmd="$cmd '$a'" ;; *) cmd="$cmd $a" ;; esac; done
+        printf '  %s$%s%s\n' "$DIM" "$cmd" "$RESET"
+    fi
+    start=$SECONDS
+    : > "$log"
+    if [ "$VERBOSE" -eq 1 ]; then
+        ( ( "$@" ) 2>&1 | tee "$log" | sed "s/^/    ${DIM}│${RESET} /"; exit "${PIPESTATUS[0]}" ) &
+    else
+        ( "$@" ) > "$log" 2>&1 &
+    fi
+    local pid=$! next=$((SECONDS + HEARTBEAT))
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep 0.2
+        if [ "$HEARTBEAT" -gt 0 ] && [ "$SECONDS" -ge "$next" ] && kill -0 "$pid" 2>/dev/null; then
+            size="$(wc -c < "$log" | tr -d ' ')"
+            # Streamed lines are progress already; the heartbeat speaks when the step is quiet.
+            if [ "$VERBOSE" -eq 0 ] || [ "$size" = "$prev" ]; then
+                last="$(awk 'NF { l = $0 } END { print l }' "$log" | cut -c1-80)"
+                printf '  %s%s… [%s/%s] still running %s (%ss)%s%s\n' "$BLUE" "$E_WAIT" "$STEP_N" "$TOTAL" \
+                    "$name" "$((SECONDS - start))" "$RESET" "${last:+  ${DIM}· ${last}${RESET}}"
+            fi
+            prev="$size"; next=$((SECONDS + HEARTBEAT))
+        fi
+    done
+    wait "$pid"; rc=$?
+    took=$((SECONDS - start))
+    if [ "$rc" -eq 0 ]; then
+        record "$name" PASS "$took"
+        printf '  %s%s✓ pass%s  %s%s in %ss%s\n' "$GREEN" "$E_PASS" "$RESET" "$DIM" "$name" "$took" "$RESET"
+        # Not streamed: the step's last lines of output, which is what it concluded.
+        if [ "$VERBOSE" -eq 0 ]; then
+            if [ -s "$log" ]; then
+                awk 'NF' "$log" | tail -n "$TAIL" | cut -c1-120 | sed "s/^/    ${DIM}│ /; s/\$/${RESET}/"
+            else
+                printf '    %s│ (no output)%s\n' "$DIM" "$RESET"
+            fi
+        fi
+    else
+        record "$name" FAIL "$took"
+        KEEP_LOGS=1
+        printf '  %s%s✗ FAIL%s  %s exited %s after %ss; last 40 lines:\n' "$BOLD$RED" "$E_FAIL" "$RESET" "$name" "$rc" "$took"
+        tail -n 40 "$log" | sed "s/^/    ${RED}│${RESET} /"
+        printf '    %sfull log: %s\n    rerun:    ./test.sh %s%s\n' "$DIM" "$log" "$name" "$RESET"
+    fi
+}
+
+# skip_step <name> <reason>: the reason names the flag or the tool that would enable the step.
+skip_step() {
+    wanted "$1" "$2" || return 0
+    printf '\n%s%s[%s/%s] ▷ %s%s  %s\n  %sskipped: %s%s\n' "$YELLOW" "$E_SKIP" "$STEP_N" "$TOTAL" "$1" "$RESET" \
+        "$(step_what "$1")" "$DIM" "$2" "$RESET"
+    record "$1" "SKIP: $2" 0
+}
+
+summary() {
+    local i=0 failed=0 skipped=0 color mark total reruns=""
+    printf '\n%s%-10s %-6s %s%s\n' "$BOLD" STEP TIME RESULT "$RESET"
+    while [ "$i" -lt "${#NAMES[@]}" ]; do
+        case "${RESULTS[$i]}" in
+            PASS) color="$GREEN"; mark="$E_GREEN" ;;
+            FAIL) color="$RED"; mark="$E_RED"; failed=$((failed + 1)); reruns="$reruns ./test.sh ${NAMES[$i]};" ;;
+            *)    color="$YELLOW"; mark="$E_YELLOW"; skipped=$((skipped + 1)) ;;
+        esac
+        printf '%-10s %-6s %s%s%s%s\n' "${NAMES[$i]}" "${SECONDS_TAKEN[$i]}s" "$color" "$mark" "${RESULTS[$i]}" "$RESET"
+        i=$((i + 1))
+    done
+    total=$((SECONDS - T0))
+    if [ "$failed" -gt 0 ]; then
+        printf '\n%s%s✗ %s of %s step(s) failed%s in %ss (%s passed, %s skipped). Logs kept in %s\n' \
+            "$BOLD$RED" "$E_RED" "$failed" "${#NAMES[@]}" "$RESET" "$total" \
+            "$((${#NAMES[@]} - failed - skipped))" "$skipped" "$LOG_DIR"
+        printf '  %srerun:%s%s\n' "$DIM" "${reruns%;}" "$RESET"
+        return 1
+    fi
+    if [ "$skipped" -gt 0 ]; then mark="$E_YELLOW"; else mark="$E_GREEN"; fi
+    printf '\n%s%s✓ All checks passed%s  %s%s step(s), %s skipped, in %ss%s\n' \
+        "$BOLD$GREEN" "$mark" "$RESET" "$DIM" "${#NAMES[@]}" "$skipped" "$total" "$RESET"
+}
+
+# --- step bodies ----------------------------------------------------------------------------------
 
 SHELLCHECK_FILES="
 test.sh
@@ -108,74 +302,13 @@ scripts/template-versions.py
 scripts/test-template-versions.py
 "
 
-# Colour: on for a terminal, off when piped. NO_COLOR turns it off, FORCE_COLOR turns it on
-# (https://no-color.org); GitHub Actions renders ANSI without being a terminal.
-if [ -n "${NO_COLOR:-}" ]; then COLOR=0
-elif [ "${FORCE_COLOR:-0}" != 0 ] || [ "${GITHUB_ACTIONS:-}" = true ]; then COLOR=1
-elif [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then COLOR=1
-else COLOR=0; fi
-if [ "$COLOR" -eq 1 ]; then
-  BOLD=$'\033[1m'; DIM=$'\033[2m'; RED=$'\033[31m'; GREEN=$'\033[32m'
-  CYAN=$'\033[36m'; RESET=$'\033[0m'
-else
-  BOLD=''; DIM=''; RED=''; GREEN=''; CYAN=''; RESET=''
-fi
-
-# What each suite proves, in one line: shown as the suite starts and by --list.
-suite_what() {
-  case "$1" in
-    toolchain)  echo "the required tools are installed, git at $GIT_MIN or newer" ;;
-    coverage)   echo "every script is in exactly one lint list; every scripts/test-* runs in a suite" ;;
-    scan)       echo "the gate finds no secret, personal value or forbidden file in the tree" ;;
-    shellcheck) echo "shellcheck is clean: security scripts at default severity, the rest at -S warning" ;;
-    zsh-syntax) echo "zsh -n parses the zsh scripts and the shell/ rc files" ;;
-    ruff)       echo "ruff check is clean over every Python script" ;;
-    bin)        echo "bin/llm routing and zero-cloud guards; the weekly cleanup, asserted statically" ;;
-    gate)       echo "the commit/push gate blocks what it must and passes what is clean" ;;
-    tools)      echo "the Claude guard hook, the GitHub sweep, the weekly audit, the dotaudit gate module" ;;
-    dotaudit)   echo "the read-only workspace audit reports what its fixtures hold" ;;
-    containers) echo "the Colima doctor (no Docker Desktop)" ;;
-    maint)      echo "the maintenance report and cache quarantine, on a fake HOME" ;;
-    pwdgen)     echo "bin/pwd-gen: lengths, classes, wordlist, exit codes" ;;
-    logs)       echo "decision log and changelog coverage: whatsup, the hooks, the gate's log rules" ;;
-    docs)       echo "policy doc links, anchors and index; workspace CLAUDE.md in sync; mermaid diagrams" ;;
-    claudemd)   echo "the CLAUDE.md fact check, against stub tools" ;;
-    templates)  echo "template dependency drift, against fixture registries (offline)" ;;
-    models)     echo "newer local models against the llm lineup, from fixture pages (offline)" ;;
-    daily)      echo "the daily report over a fake HOME and ~/dev: jobs, repos, TODO diff, privacy (offline)" ;;
-    app)        echo "the local web app on a loopback port: token, Host check, paths, escaping, CSP" ;;
-    entry)      echo "init.sh and run.sh: help, usage errors, --check never installs" ;;
-    restore)    echo "a clean restore in a debian container ends in the expected state" ;;
-    *)          echo "(no description: add one to suite_what)" ;;
-  esac
-}
-
-RESULTS=""
-FAILED=0
-T0=$(date +%s)
-run_suite() { # <name> <command...>: says what the suite proves, runs it with its output streaming
-  local name="$1" rc start took; shift
-  [ -z "$ONLY" ] || [ "$ONLY" = "$name" ] || return 0
-  if [ "$LIST" = 1 ]; then printf '%s%-11s%s %s\n' "$BOLD" "$name" "$RESET" "$(suite_what "$name")"; return 0; fi
-  printf '\n%s════ %s ════%s  %s\n' "$BOLD$CYAN" "$name" "$RESET" "$(suite_what "$name")"
-  start=$(date +%s)
-  "$@"; rc=$?
-  took=$(( $(date +%s) - start ))
-  if [ "$rc" = 0 ]; then
-    RESULTS="$RESULTS\n  ${GREEN}✓${RESET} $(printf '%-11s' "$name") ${DIM}${took}s${RESET}"
-  else
-    RESULTS="$RESULTS\n  ${BOLD}${RED}✗ $(printf '%-11s' "$name")${RESET} ${DIM}${took}s${RESET}  exit $rc  ${DIM}rerun: ./test.sh $name${RESET}"
-    FAILED=1
-  fi
-}
-
 # version_ge <have> <want> — dotted versions, numeric per field.
 # shellcheck disable=SC2329 # called from toolchain_check
 version_ge() {
   [ "$(printf '%s\n%s\n' "$2" "$1" | sort -t. -k1,1n -k2,2n -k3,3n | head -n 1)" = "$2" ]
 }
 
-# shellcheck disable=SC2329 # invoked through run_suite
+# shellcheck disable=SC2329 # invoked through run_step
 toolchain_check() {
   local t rc=0 v
   for t in $REQUIRED_TOOLS; do
@@ -207,8 +340,9 @@ script_kind() {
   printf '%s' "$kind"
 }
 
-# shellcheck disable=SC2329 # invoked through run_suite
+# shellcheck disable=SC2329,SC2337 # invoked through run_step; runs without pipefail, as it always did
 coverage_check() {
+  set +o pipefail  # its own subshell: grep -q may close a pipe early
   local f kind n rc=0 lists all_sc exempt manual
   all_sc="$(list_paths "$SHELLCHECK_FILES"; list_paths "$SHELLCHECK_WARN_FILES")"
   exempt="$(list_paths "$LINT_EXEMPT")"
@@ -248,13 +382,13 @@ EOF
   return "$rc"
 }
 
-# shellcheck disable=SC2329 # invoked through run_suite
+# shellcheck disable=SC2329 # invoked through run_step
 scan_tree() {
   [ -x security/gate.sh ] || { echo "security/gate.sh missing"; return 1; }
   security/gate.sh scan-tree && echo "scan: working tree clean (gate scan-tree)"
 }
 
-# shellcheck disable=SC2329 # invoked through run_suite
+# shellcheck disable=SC2329 # invoked through run_step
 shellcheck_all() {
   command -v shellcheck >/dev/null 2>&1 || { echo "shellcheck is not installed"; return 1; }
   local rc=0
@@ -267,7 +401,7 @@ shellcheck_all() {
   return "$rc"
 }
 
-# shellcheck disable=SC2329 # invoked through run_suite
+# shellcheck disable=SC2329 # invoked through run_step
 zsh_syntax_all() {
   command -v zsh >/dev/null 2>&1 || { echo "zsh is not installed"; return 1; }
   local f rc=0
@@ -278,30 +412,43 @@ zsh_syntax_all() {
   return "$rc"
 }
 
-# shellcheck disable=SC2329 # invoked through run_suite
+# shellcheck disable=SC2329 # invoked through run_step
 ruff_all() {
   command -v ruff >/dev/null 2>&1 || { echo "ruff is not installed"; return 1; }
   # shellcheck disable=SC2086 # the list is deliberately word-split
   ruff check $PYTHON_FILES && echo "ruff: clean ($(echo $PYTHON_FILES | wc -w | tr -d ' ') files)"
 }
 
-run_suite toolchain toolchain_check
-run_suite coverage coverage_check
-run_suite scan     scan_tree
-run_suite shellcheck shellcheck_all
-run_suite ruff     ruff_all
-run_suite gate     bash scripts/test-security-gate.sh $VERBOSE
-run_suite tools    bash scripts/test-security-tools.sh $VERBOSE
-run_suite dotaudit bash scripts/test-dev-audit.sh $VERBOSE
-run_suite logs     bash scripts/test-logs.sh $VERBOSE
-run_suite docs     python3 scripts/test-docs.py $VERBOSE
-run_suite templates python3 scripts/test-template-versions.py $VERBOSE
-[ "$LIST" = 0 ] || exit 0
+# --- the suite ------------------------------------------------------------------------------------
 
-printf '\n%s════ test.sh summary ════%s%b\n' "$BOLD" "$RESET" "$RESULTS"
-if [ "$FAILED" = 0 ]; then
-  printf '\n%sAll suites passed%s  %sin %ss%s\n' "$BOLD$GREEN" "$RESET" "$DIM" "$(( $(date +%s) - T0 ))" "$RESET"
-else
-  printf '\n%sSome suites failed%s  %sin %ss%s\n' "$BOLD$RED" "$RESET" "$DIM" "$(( $(date +%s) - T0 ))" "$RESET"
-fi
-exit "$FAILED"
+# run_suite <name> <command...>: the name this file has always used for a step. scripts/test-logs.sh
+# and coverage_check look for "run_suite <name>" lines here, so the suite keeps the name.
+run_suite() { run_step "$@"; }
+
+# The test-* scripts get --verbose only when it was asked for (-v/--verbose), never by CI's default.
+# shellcheck disable=SC2086 # $SUITE_VERBOSE is empty or one word: deliberately unquoted
+suite() {
+    run_suite toolchain toolchain_check
+    run_suite coverage coverage_check
+    run_suite scan     scan_tree
+    run_suite shellcheck shellcheck_all
+    run_suite ruff     ruff_all
+    run_suite gate     bash scripts/test-security-gate.sh $SUITE_VERBOSE
+    run_suite tools    bash scripts/test-security-tools.sh $SUITE_VERBOSE
+    run_suite dotaudit bash scripts/test-dev-audit.sh $SUITE_VERBOSE
+    run_suite logs     bash scripts/test-logs.sh $SUITE_VERBOSE
+    run_suite docs     python3 scripts/test-docs.py $SUITE_VERBOSE
+    run_suite templates python3 scripts/test-template-versions.py $SUITE_VERBOSE
+}
+
+suite
+[ "$TOTAL" -gt 0 ] || { echo "No step named '$ONLY' (see ./test.sh --list)"; exit 2; }
+if [ "$LIST" -eq 1 ]; then PHASE=list; suite; exit 0; fi
+
+LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/$PROJECT-test.XXXXXX")"
+KEEP_LOGS=0   # a failed step sets this: its full log is worth reading
+trap '[ "$KEEP_LOGS" -eq 1 ] || rm -rf "$LOG_DIR"' EXIT
+T0=$SECONDS
+preamble
+PHASE=run; suite
+summary
